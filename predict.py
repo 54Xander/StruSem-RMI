@@ -1,3 +1,4 @@
+import argparse
 import os
 
 import pandas as pd
@@ -155,10 +156,50 @@ def process_row(row, tokenizers, models):
     )
 
 
+def read_prediction_input(path):
+    """Read a prediction table in XLSX or UTF-8 CSV format."""
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix == ".csv":
+        return pd.read_csv(path, encoding="utf-8-sig")
+    if suffix == ".xlsx":
+        return pd.read_excel(path)
+    raise ValueError(f"Unsupported input format: {suffix}. Use .csv or .xlsx.")
+
+
+def save_prediction_output(df, path):
+    """Save prediction results in the format selected by the filename."""
+    suffix = os.path.splitext(path)[1].lower()
+    if suffix not in {".csv", ".xlsx"}:
+        raise ValueError(f"Unsupported output format: {suffix}. Use .csv or .xlsx.")
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    if suffix == ".csv":
+        df.to_csv(path, index=False, encoding="utf-8-sig")
+    else:
+        df.to_excel(path, index=False)
+
+
 def main():
-    input_path = "prediction/example.xlsx"
-    output_path = "prediction/prediction_results.xlsx"
-    os.makedirs("prediction", exist_ok=True)
+    parser = argparse.ArgumentParser(
+        description="Predict RNA-small molecule interactions with StruSem-RMI."
+    )
+    parser.add_argument(
+        "--input",
+        default="prediction/example.xlsx",
+        help="Input .xlsx or .csv file (default: prediction/example.xlsx).",
+    )
+    parser.add_argument(
+        "--output",
+        default="prediction/prediction_results.xlsx",
+        help="Output .xlsx or .csv file (default: prediction/prediction_results.xlsx).",
+    )
+    options = parser.parse_args()
+    input_path = options.input
+    output_path = options.output
+
+    if os.path.splitext(input_path)[1].lower() not in {".csv", ".xlsx"}:
+        parser.error("--input must be a .csv or .xlsx file.")
+    if os.path.splitext(output_path)[1].lower() not in {".csv", ".xlsx"}:
+        parser.error("--output must be a .csv or .xlsx file.")
 
     if not os.path.exists(input_path):
         raise FileNotFoundError(f"Prediction input not found: {input_path}")
@@ -168,7 +209,7 @@ def main():
             "Train the model first or update args['model_weight']."
         )
 
-    df = pd.read_excel(input_path)
+    df = read_prediction_input(input_path)
     print(f"[Data] Loaded {len(df)} prediction rows.")
 
     required_columns = {
@@ -196,6 +237,7 @@ def main():
     model.load_state_dict(state_dict)
     model.eval()
 
+    interaction_scores = []
     predictions = []
     print("[Predict] Running inference...")
 
@@ -209,14 +251,16 @@ def main():
 
         with torch.no_grad():
             output = model(data_obj)
-            probability = torch.sigmoid(output["out"]).item()
-            predictions.append(int(probability >= 0.5))
+            interaction_score = torch.sigmoid(output["out"]).item()
+            interaction_scores.append(interaction_score)
+            predictions.append(int(interaction_score >= 0.5))
 
         if (idx + 1) % 10 == 0 or (idx + 1) == len(df):
             print(f"  Completed: {idx + 1}/{len(df)}")
 
+    df["Interaction_Score"] = interaction_scores
     df["Prediction"] = predictions
-    df.to_excel(output_path, index=False)
+    save_prediction_output(df, output_path)
     print(f"[Done] Prediction results saved to: {output_path}")
 
 
