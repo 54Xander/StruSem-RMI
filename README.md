@@ -30,10 +30,11 @@ In the five-fold warm-start evaluation, StruSem-RMI achieved:
 ```text
 .
 ├── data/
-│   └── RSID/
-│       ├── Molecule.xlsx
-│       ├── RNA.xlsx
-│       └── RNA-Molecule.xlsx
+│   ├── RSID/
+│   │   ├── Molecule.xlsx
+│   │   ├── RNA.xlsx
+│   │   └── RNA-Molecule.xlsx
+│   └── processed.zip
 ├── figures/
 ├── model/
 ├── prediction/
@@ -203,6 +204,8 @@ Offline features are cached under:
 ```text
 data/processed/
 ```
+
+Preprocessed data for Fold 1 of the warm-start evaluation are provided in `data/processed.zip`. Extract the archive into `data/` before training.
 
 Trained checkpoints are saved as:
 
