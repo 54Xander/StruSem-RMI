@@ -1,10 +1,4 @@
-# StruSem-RMI portable bootstrap environment.
-# This deliberately does NOT resolve or install PyTorch or CUDA packages.
-# After 'conda env create -f environment.yml', follow README.md:
-# choose a CPU/GPU PyTorch build, then pip install -r requirements.txt.
-#
-# For the original machine-exported CUDA 12.1 snapshot, see:
-# legacy/environment-original-cu121.yml
+# Install PyTorch and other dependencies as described in README.md.
 name: StruSem-RMI
 channels:
   - conda-forge
