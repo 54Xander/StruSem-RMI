@@ -1,489 +1,390 @@
-import argparse
-import os
-
 import numpy as np
+import os
 import pandas as pd
 import torch
-from rdkit import RDLogger
 from sklearn.model_selection import StratifiedKFold, train_test_split
-from torch_geometric.data import Data
-from transformers import AutoModel, AutoTokenizer
+from rdkit import Chem
+from rdkit.Chem import AllChem
 
-from utils import rna2D_from_dot
+from tqdm import tqdm
+from transformers import EsmModel, EsmTokenizer, EsmConfig
+from utils.chem_utils import (
+    smile_to_graph,
+    get_smiles_graph,
+    compute_fingerprint,
+    MultimodalDataset,
+    get_scaffold
+)
+import logging
+from transformers import logging as transformers_logging
+transformers_logging.set_verbosity_error()
+
+import random
+import hashlib
+import json
+from rdkit import RDLogger
+RDLogger.DisableLog('rdApp.*')
+
+def quantile_discretize(values, n_bins=5):
+    return pd.qcut(values, q=n_bins, labels=False, duplicates="drop")
+
+def split_prefix(dataset, split_mode, fold):
+    return f"{dataset}_{split_mode}_fold{fold}"
 
 
-RDLogger.DisableLog("rdApp.*")
-os.environ["HF_HUB_DISABLE_SYMLINKS_WARNING"] = "1"
+def processed_cache_fingerprint(seed, n_splits, val_size, split_mode, max_rna_len):
+    payload = f"seed={int(seed)}|n_splits={int(n_splits)}|val_size={float(val_size):.12g}|"
+    payload += f"split_mode={split_mode}|max_rna_len={int(max_rna_len)}"
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()[:12]
 
 
-class SimpleRnaTokenizer:
-    """Minimal tokenizer compatible with the local RNABERT vocabulary."""
+def save_split(dataset, fold, df_tra, df_val, df_tes, split_mode="random"):
+    os.makedirs("data/processed", exist_ok=True)
+    prefix = split_prefix(dataset, split_mode, fold)
+    df_tra.to_csv(f"data/processed/{prefix}_tra.csv", index=False)
+    df_val.to_csv(f"data/processed/{prefix}_val.csv", index=False)
+    df_tes.to_csv(f"data/processed/{prefix}_tes.csv", index=False)
 
-    def __init__(self, model_path):
-        vocab_path = os.path.join(model_path, "vocab.txt")
-        self.vocab = {}
 
-        if os.path.exists(vocab_path):
-            with open(vocab_path, "r", encoding="utf-8") as file:
-                for idx, line in enumerate(file):
-                    self.vocab[line.strip()] = idx
+def get_train_y_stats(df_train):
+    values = pd.to_numeric(df_train["pKd"], errors="coerce").dropna().to_numpy(dtype=np.float64)
+    if values.size == 0:
+        raise ValueError("Training split contains no valid pKd labels")
+    return float(values.min()), float(values.max())
+
+
+def save_fold_train_stats(dataset, fold, df_train, split_mode="random"):
+    stats = get_train_y_stats(df_train)
+    stats_path = f"data/processed/{split_prefix(dataset, split_mode, fold)}_train_y_stats.pt"
+    os.makedirs(os.path.dirname(stats_path), exist_ok=True)
+    torch.save(stats, stats_path)
+    return stats
+
+
+def load_fold_train_stats(dataset, fold, df_train=None, split_mode="random"):
+    stats_path = f"data/processed/{split_prefix(dataset, split_mode, fold)}_train_y_stats.pt"
+    if os.path.exists(stats_path):
+        stats = torch.load(stats_path, map_location="cpu", weights_only=True)
+        return float(stats[0]), float(stats[1])
+    if df_train is None:
+        train_path = f"data/processed/{split_prefix(dataset, split_mode, fold)}_tra.csv"
+        if not os.path.exists(train_path):
+            raise FileNotFoundError(f"Missing training split for fold {fold}: {train_path}")
+        df_train = pd.read_csv(train_path)
+    return save_fold_train_stats(dataset, fold, df_train, split_mode=split_mode)
+
+def save_mol_features(dataset, fold, df_train, split_mode="random"):
+    save_path = f"data/processed/{split_prefix(dataset, split_mode, fold)}_train_mol_features.npz"
+    os.makedirs(os.path.dirname(save_path), exist_ok=True)
+    smiles_list = df_train["SMILES"].dropna().unique().tolist()
+    fingerprints = []
+    scaffolds = []
+    for s in smiles_list:
+        mol = Chem.MolFromSmiles(s)
+        if mol is None: continue
+        fp = AllChem.GetMorganFingerprintAsBitVect(mol, 2, nBits=2048)
+        fingerprints.append(fp.ToBitString())
+        scaff = get_scaffold(s)
+        if scaff: scaffolds.append(scaff)
+    np.savez(save_path, smiles=smiles_list, fingerprints=fingerprints, scaffolds=scaffolds)
+    print(f"已保存训练集分子特征至 {save_path}")
+
+def ensure_global_stats(dataset, force_recalc=False):
+    stats_dir = os.path.join("data", "processed")
+    os.makedirs(stats_dir, exist_ok=True)
+    
+    stats_path = os.path.join(stats_dir, f"{dataset}_global_stats.pt")
+    
+    if os.path.exists(stats_path) and not force_recalc:
+        print(f"[Info] Loading existing global stats from {stats_path}")
+        return torch.load(stats_path)
+
+    print(f"[Info] Global stats not found (or force recalc). Calculating from raw data...")
+    
+    fpath = f"data/{dataset}/RNA-Molecule.xlsx"
+    if not os.path.exists(fpath):
+        fpath = f"data/{dataset}/{dataset}.xlsx"
+    
+    if not os.path.exists(fpath):
+        if os.path.exists("RNA-Molecule.xlsx"):
+            fpath = "RNA-Molecule.xlsx"
         else:
-            self.vocab = {
-                "[PAD]": 0,
-                "[UNK]": 1,
-                "[CLS]": 2,
-                "[SEP]": 3,
-                "A": 4,
-                "U": 5,
-                "G": 6,
-                "C": 7,
-                "N": 8,
-            }
+            raise FileNotFoundError(f"Cannot find raw data excel to compute stats at: {fpath}")
 
-        self.pad_token_id = self.vocab.get("[PAD]", 0)
-        self.cls_token_id = self.vocab.get("[CLS]", 2)
-        self.sep_token_id = self.vocab.get("[SEP]", 3)
-        self.unk_token_id = self.vocab.get("[UNK]", 1)
+    print(f"[Info] Reading raw data from: {fpath}")
+    df_temp = pd.read_excel(fpath)
+    
+    if "pKd" not in df_temp.columns:
+        raise ValueError(f"Column 'pKd' not found in {fpath}")
 
-    def __call__(
-        self,
-        text,
-        max_length=220,
-        padding="max_length",
-        truncation=True,
-        return_tensors="pt",
-    ):
-        text = str(text) if text is not None else ""
-        tokens = list(text.upper())
-        input_ids = [self.vocab.get(token, self.unk_token_id) for token in tokens]
+    g_min = float(df_temp["pKd"].min())
+    g_max = float(df_temp["pKd"].max())
+    
+    print(f"[Global Stats] Dataset: {dataset} | Min: {g_min:.4f} | Max: {g_max:.4f}")
+    
+    torch.save((g_min, g_max), stats_path)
+    print(f"[Info] Saved global stats to {stats_path}")
+    
+    return g_min, g_max
 
-        if truncation and len(input_ids) > max_length - 2:
-            input_ids = input_ids[: max_length - 2]
+def extract_rna_features(dataset_name, force_recalc=False):
+    save_path = f"data/processed/{dataset_name}_rna_fm_embeddings.npy"
+    
+    if os.path.exists(save_path) and not force_recalc:
+        print(f"[Info] Loading cached RNA embeddings from {save_path}")
+        return np.load(save_path, allow_pickle=True).item()
 
-        input_ids = [self.cls_token_id] + input_ids + [self.sep_token_id]
-        attention_mask = [1] * len(input_ids)
+    print("[Info] Extracting RNA features with RNA-FM (Weight Re-mapping Mode)...")
+    
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model_path = "./pre-train/RNA-FM"
+    
+    try:
+        config = EsmConfig.from_pretrained(model_path)
+        tokenizer = EsmTokenizer.from_pretrained(model_path)
+        model = EsmModel(config)
+        
+        weight_file = os.path.join(model_path, "pytorch_model.bin")
+        if not os.path.exists(weight_file):
+            weight_file = os.path.join(model_path, "model.safetensors")
+            
+        print(f"[Info] Mapping weights from {weight_file}...")
+        state_dict = torch.load(weight_file, map_location="cpu", weights_only=True)
+        
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            new_key = k.replace("rnafm.", "").replace("layer_norm", "LayerNorm")
+            new_state_dict[new_key] = v
+            
+        model.load_state_dict(new_state_dict, strict=False)
+        model.to(device).eval()
+        
+    except Exception as e:
+        print(f"[Error] Load failed: {e}")
+        raise e
 
-        if padding == "max_length" and len(input_ids) < max_length:
-            pad_len = max_length - len(input_ids)
-            input_ids += [self.pad_token_id] * pad_len
-            attention_mask += [0] * pad_len
+    rna_file_path = f"data/{dataset_name}/RNA.xlsx"
+    if not os.path.exists(rna_file_path):
+        rna_file_path = "data/RNA-Molecule/RNA.xlsx"
+    
+    try:
+        df = pd.read_excel(rna_file_path)
+    except ImportError:
+        print("\n[Critical] Please install 'openpyxl' to read Excel: pip install openpyxl")
+        return None
 
-        if return_tensors == "pt":
-            return {
-                "input_ids": torch.tensor([input_ids]),
-                "attention_mask": torch.tensor([attention_mask]),
-            }
-
-        return {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-        }
-
-    @classmethod
-    def from_pretrained(cls, path):
-        return cls(path)
-
-
-def extract_feature(model, inputs, device):
-    """Extract one pooled feature vector from a pretrained encoder."""
-    input_ids = inputs["input_ids"].to(device)
-    attention_mask = inputs["attention_mask"].to(device)
+    rna_dict = {}
+    seqs = df["RNA_Sequence"].tolist()
+    ids = df["RNA_ID"].tolist()
 
     with torch.no_grad():
-        outputs = model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-        )
-        if (
-            hasattr(outputs, "pooler_output")
-            and outputs.pooler_output is not None
-        ):
-            feature = outputs.pooler_output
-        else:
-            feature = outputs.last_hidden_state[:, 0, :]
+        for i in tqdm(range(0, len(seqs), 4), desc="RNA-FM Inference"):
+            batch_seqs = [str(s).upper() for s in seqs[i : i+4]]
+            batch_ids = ids[i : i+4]
+            
+            inputs = tokenizer(batch_seqs, return_tensors="pt", padding=True, truncation=True, max_length=1024).to(device)
+            outputs = model(**inputs)
+            last_hidden = outputs.last_hidden_state 
+            masks = inputs['attention_mask'] 
+            
+            for j, bid in enumerate(batch_ids):
+                real_len = masks[j].sum().item()
+                token_embeddings = last_hidden[j, :real_len, :].cpu().numpy().astype(np.float32)
+                rna_dict[bid] = token_embeddings
 
-    return feature.cpu()
-
-
-def read_raw_data(dataset_path, n_splits=5, seed=42, val_size=0.1):
-    """Create stratified random train/validation/test folds."""
-    dataset_name = os.path.basename(os.path.normpath(dataset_path))
-    processed_dir = "data/processed"
-    os.makedirs(processed_dir, exist_ok=True)
-
-    molecule_path = os.path.join(dataset_path, "Molecule.xlsx")
-    rna_path = os.path.join(dataset_path, "RNA.xlsx")
-    interaction_path = os.path.join(dataset_path, "RNA-Molecule.xlsx")
-
-    df_molecules = pd.read_excel(molecule_path)
-    molecules_map = {
-        row["Small molecule_ID"]: row["SMILES"]
-        for _, row in df_molecules.iterrows()
-    }
-    mol_info_map = {
-        row["Small molecule_ID"]: (
-            str(row["Small molecule information"])
-            if pd.notna(row["Small molecule information"])
-            else ""
-        )
-        for _, row in df_molecules.iterrows()
-    }
-
-    df_rnas = pd.read_excel(rna_path).set_index("RNA_ID")
-    if "RNA information" not in df_rnas.columns:
-        df_rnas["RNA information"] = ""
-
-    df_labels = pd.read_excel(interaction_path)
-
-    mol_id_col = "Small molecule_ID"
-    label_col = "label"
-
-    splitter = StratifiedKFold(
-        n_splits=n_splits,
-        shuffle=True,
-        random_state=seed,
-    )
-    splits = list(splitter.split(df_labels, df_labels[label_col]))
-
-    all_folds_data = []
-
-    for fold_idx, (train_idx, test_idx) in enumerate(splits, start=1):
-        df_train_full = df_labels.iloc[train_idx]
-        df_test = df_labels.iloc[test_idx]
-
-        df_train, df_val = train_test_split(
-            df_train_full,
-            test_size=val_size,
-            stratify=df_train_full[label_col],
-            random_state=seed,
-        )
-
-        processed_dfs = []
-        for df_subset, split_name in zip(
-            [df_train, df_val, df_test],
-            ["tra", "val", "tes"],
-        ):
-            df_subset = df_subset.merge(
-                df_rnas,
-                left_on="RNA_ID",
-                right_index=True,
-            )
-            df_subset["SMILES"] = df_subset[mol_id_col].map(molecules_map)
-            df_subset["Small_molecule_information"] = df_subset[
-                mol_id_col
-            ].map(mol_info_map)
-            df_subset = df_subset.dropna(subset=["SMILES"])
-
-            csv_path = os.path.join(
-                processed_dir,
-                f"{dataset_name}_fold{fold_idx}_{split_name}.csv",
-            )
-            df_subset.to_csv(csv_path, index=False)
-            processed_dfs.append(df_subset)
-
-        all_folds_data.append(tuple(processed_dfs))
-        print(
-            f"  [Fold {fold_idx}] Split complete. "
-            f"Train: {len(processed_dfs[0])}, "
-            f"Val: {len(processed_dfs[1])}, "
-            f"Test: {len(processed_dfs[2])}"
-        )
-
-    return all_folds_data
-
-
-def trans_multimodal(
-    dataset_path,
-    df_data,
-    split_name,
-    fold,
-    args,
-    models_dict,
-    device,
-):
-    """Generate and cache offline multimodal features."""
-    dataset_name = os.path.basename(os.path.normpath(dataset_path))
-    pt_path = f"data/processed/{dataset_name}_fold{fold}_{split_name}.pt"
-
-    if os.path.exists(pt_path):
-        print(f"[Cache] Loading offline feature data: {pt_path}")
-        return torch.load(pt_path, weights_only=False)
-
-    print(
-        f"[Process] Generating offline features for "
-        f"{split_name} (Fold {fold})..."
-    )
-
-    def get_arg(key):
-        return args[key] if isinstance(args, dict) else getattr(args, key)
-
-    tok_chem = AutoTokenizer.from_pretrained(
-        get_arg("mol_chem_path"),
-        local_files_only=True,
-    )
-    tok_bio = AutoTokenizer.from_pretrained(
-        get_arg("mol_sem_path"),
-        local_files_only=True,
-    )
-    tok_rna = SimpleRnaTokenizer.from_pretrained(get_arg("rnabert_path"))
-
-    max_seq_len = get_arg("max_seq_len")
-    max_mol_len = get_arg("max_mol_len")
-
-    model_chem = models_dict["mol_chem"]
-    model_bio = models_dict["mol_sem"]
-    model_rna = models_dict["rnabert"]
-
-    data_list = []
-
-    for idx, (_, row) in enumerate(df_data.iterrows()):
-        if idx % 100 == 0:
-            percent = (idx / max(len(df_data), 1)) * 100
-            print(
-                f"  Processing {idx}/{len(df_data)} ({percent:.0f}%)...",
-                end="\r",
-            )
-
-        smiles = str(row["SMILES"]) if pd.notna(row["SMILES"]) else ""
-        mol_text = (
-            str(row["Small_molecule_information"])
-            if pd.notna(row["Small_molecule_information"])
-            else ""
-        )
-        rna_seq = (
-            str(row["1D Sequence"])
-            if pd.notna(row["1D Sequence"])
-            else ""
-        )
-        rna_text = (
-            str(row["RNA information"])
-            if pd.notna(row["RNA information"])
-            else ""
-        )
-        dot_bracket = (
-            str(row["Dot bracket"])
-            if pd.notna(row["Dot bracket"])
-            else ""
-        )
-
-        chem_tokens = tok_chem(
-            smiles,
-            max_length=max_mol_len,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        mol_chem_feat = extract_feature(
-            model_chem,
-            chem_tokens,
-            device,
-        )
-
-        mol_sem_tokens = tok_bio(
-            f"{smiles} [SEP] {mol_text}",
-            max_length=128,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        mol_sem_feat = extract_feature(
-            model_bio,
-            mol_sem_tokens,
-            device,
-        )
-
-        rna_tokens = tok_rna(
-            rna_seq,
-            max_length=max_seq_len,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        rna_bert_feat = extract_feature(
-            model_rna,
-            rna_tokens,
-            device,
-        )
-
-        rna_sem_tokens = tok_bio(
-            f"{rna_seq} [SEP] {rna_text}",
-            max_length=max_seq_len,
-            padding="max_length",
-            truncation=True,
-            return_tensors="pt",
-        )
-        rna_sem_feat = extract_feature(
-            model_bio,
-            rna_sem_tokens,
-            device,
-        )
-
-        is_valid_2d = int(
-            bool(dot_bracket) and "(" in dot_bracket
-        )
-        rna_2d_x = torch.zeros(
-            (max_seq_len, 5),
-            dtype=torch.float,
-        )
-        rna_2d_edge_index = torch.empty(
-            (2, 0),
-            dtype=torch.long,
-        )
-        rna_2d_edge_type = torch.empty(
-            (0,),
-            dtype=torch.long,
-        )
-
-        if is_valid_2d:
-            try:
-                result_2d = rna2D_from_dot(
-                    rna_seq[:max_seq_len].ljust(max_seq_len, "N"),
-                    dot_bracket[:max_seq_len].ljust(max_seq_len, "."),
-                )
-                (
-                    rna_2d_x,
-                    rna_2d_edge_index,
-                    rna_2d_edge_type,
-                ) = result_2d
-            except Exception:
-                is_valid_2d = 0
-                rna_2d_x = torch.zeros(
-                    (max_seq_len, 5),
-                    dtype=torch.float,
-                )
-                rna_2d_edge_index = torch.empty(
-                    (2, 0),
-                    dtype=torch.long,
-                )
-                rna_2d_edge_type = torch.empty(
-                    (0,),
-                    dtype=torch.long,
-                )
-
-        mol_mask = torch.tensor(
-            [
-                int(len(smiles) > 5),
-                int(len(mol_text) > 5),
-            ],
-            dtype=torch.float,
-        )
-        rna_mask = torch.tensor(
-            [
-                int(len(rna_seq) > 0),
-                int(len(rna_text) > 5),
-                is_valid_2d,
-            ],
-            dtype=torch.float,
-        )
-
-        data = Data(
-            y=torch.tensor([row["label"]], dtype=torch.float),
-            mol_chem_feat=mol_chem_feat.squeeze(0),
-            mol_sem_feat=mol_sem_feat.squeeze(0),
-            rna_bert_feat=rna_bert_feat.squeeze(0),
-            rna_sem_feat=rna_sem_feat.squeeze(0),
-            rna_2d_x=rna_2d_x.float().contiguous(),
-            rna_2d_edge_index=(
-                rna_2d_edge_index.long().contiguous()
-            ),
-            rna_2d_edge_type=(
-                rna_2d_edge_type.long().contiguous()
-            ),
-            mol_mask=mol_mask,
-            rna_mask=rna_mask,
-            num_nodes=rna_2d_x.size(0),
-        )
-        data_list.append(data)
-
-    print()
     os.makedirs("data/processed", exist_ok=True)
-    torch.save(data_list, pt_path)
-    return data_list
+    np.save(save_path, rna_dict)
+    return rna_dict
 
 
-def run_generation(args):
-    """Generate all folds and offline features."""
-    args_dict = vars(args) if not isinstance(args, dict) else args
+def load_fixed_random_splits(dataset, n_splits, seed, val_size):
+    """Use the released partitions verbatim when a split manifest is present.
 
-    print("=" * 50)
-    print("[Auto-Gen] Starting data generation workflow")
-    print(f"  Dataset: {args_dict.get('dataset', 'RSID')}")
-    print("=" * 50)
+    With no manifest, the original split-generation workflow is unchanged.
+    Use a separate workspace for experiments with different split settings.
+    """
+    base = "data/processed"
+    manifest_path = os.path.join(base, f"{dataset}_random_split_manifest.json")
+    if not os.path.isfile(manifest_path):
+        return None
 
-    if "dataset_path" not in args_dict:
-        args_dict["dataset_path"] = os.path.join(
-            "data",
-            args_dict.get("dataset", "RSID"),
+    with open(manifest_path, encoding="utf-8") as f:
+        manifest = json.load(f)
+    expected = (dataset, "random", int(n_splits), int(seed), float(val_size))
+    recorded = (manifest["dataset"], manifest["split_mode"],
+                manifest["n_splits"], manifest["seed"], manifest["val_size"])
+    if expected != recorded:
+        raise ValueError(
+            "Requested split settings differ from the released partitions. "
+            "Use a separate workspace to generate a new split."
         )
 
-    if not os.path.exists(args_dict["dataset_path"]):
-        raise FileNotFoundError(
-            f"Dataset path does not exist: "
-            f"{args_dict['dataset_path']}"
+    def verify_file(path, expected_hash):
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"Missing released file: {path}")
+        with open(path, "rb") as f:
+            actual_hash = hashlib.sha256(f.read()).hexdigest()
+        if actual_hash != expected_hash:
+            raise ValueError(f"Released file checksum mismatch: {path}")
+
+    for path, checksum in manifest["raw_data_sha256"].items():
+        verify_file(path, checksum)
+
+    all_folds = []
+    for fold in range(1, int(n_splits) + 1):
+        prefix = split_prefix(dataset, "random", fold)
+        frames = []
+        for part in ("tra", "val", "tes"):
+            name = f"{prefix}_{part}.csv"
+            path = os.path.join(base, name)
+            verify_file(path, manifest["csv_sha256"][name])
+            # Keep the archived ordering and the existing numeric ID types.
+            frames.append(pd.read_csv(path))
+        all_folds.append(tuple(frames))
+
+    # Normalization and molecular features are derived only from each
+    # archived training partition; the source CSV files are never rewritten.
+    for fold, (df_tra, _, _) in enumerate(all_folds, start=1):
+        lo, hi = get_train_y_stats(df_tra)
+        if not np.isfinite([lo, hi]).all() or hi <= lo:
+            raise ValueError(f"Invalid training-label range in fold {fold}")
+        stats_path = os.path.join(
+            base, f"{split_prefix(dataset, 'random', fold)}_train_y_stats.pt"
         )
+        if os.path.isfile(stats_path):
+            stats = torch.load(stats_path, map_location="cpu", weights_only=True)
+            if len(stats) != 2 or not np.allclose(
+                    [float(stats[0]), float(stats[1])], [lo, hi], rtol=0, atol=1e-7):
+                raise ValueError(f"Training-label statistics mismatch: {stats_path}")
+        else:
+            save_fold_train_stats(dataset, fold, df_tra, split_mode="random")
+        # These derived files may be generated anew; they are not fixed splits.
+        feature_path = os.path.join(
+            base, f"{split_prefix(dataset, 'random', fold)}_train_mol_features.npz"
+        )
+        if not os.path.isfile(feature_path):
+            save_mol_features(dataset, fold, df_tra, split_mode="random")
+    print("[Info] Using released fixed random-interaction partitions.")
+    return all_folds
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[Init] Loading pretrained models on {device}...")
 
-    def load_model(path):
-        print(f"  Loading model from {path}...")
-        return AutoModel.from_pretrained(
-            path,
-            local_files_only=True,
-            trust_remote_code=True,
-        ).to(device).eval()
+def read_raw_data_RNA_Molecule(dataset, n_splits, seed, val_size):
+    fixed_folds = load_fixed_random_splits(dataset, n_splits, seed, val_size)
+    if fixed_folds is not None:
+        return fixed_folds
+    print(f"[Info] 处理 {dataset} 数据（基于样本的交叉验证）")
+    fpath = f"data/{dataset}/"
+    df_mol = pd.read_excel(fpath + "Molecule.xlsx")
+    smiles_map = dict(zip(df_mol["Molecule_ID"], df_mol["SMILES"]))
+    df_rnas = pd.read_excel(fpath + "RNA.xlsx")
+    df_rnas.set_index("RNA_ID", inplace=True)
+    df_all = pd.read_excel(fpath + "RNA-Molecule.xlsx")
+    labels = quantile_discretize(df_all["pKd"], n_bins=5)
+    skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
 
-    models_dict = {
-        "mol_chem": load_model(args_dict["mol_chem_path"]),
-        "mol_sem": load_model(args_dict["mol_sem_path"]),
-        "rnabert": load_model(args_dict["rnabert_path"]),
-    }
+    all_folds = []
+    fold = 1
+    for train_idx, test_idx in skf.split(df_all, labels):
+        print(f"[Fold {fold}]")
+        df_train = df_all.iloc[train_idx].copy()
+        df_test = df_all.iloc[test_idx].copy()
+        df_train, df_val = train_test_split(df_train, test_size=val_size, random_state=seed, stratify=quantile_discretize(df_train["pKd"]))
+        
+        df_train = df_train.merge(df_rnas, left_on="RNA_ID", right_index=True)
+        df_val = df_val.merge(df_rnas, left_on="RNA_ID", right_index=True)
+        df_test = df_test.merge(df_rnas, left_on="RNA_ID", right_index=True)
+        
+        df_train["SMILES"] = df_train["Molecule_ID"].map(smiles_map)
+        df_val["SMILES"] = df_val["Molecule_ID"].map(smiles_map)
+        df_test["SMILES"] = df_test["Molecule_ID"].map(smiles_map)
+        
+        cols = ["RNA_ID", "RNA_Sequence", "Molecule_ID", "SMILES", "pKd"]
+        df_train = df_train[cols].dropna()
+        df_val = df_val[cols].dropna()
+        df_test = df_test[cols].dropna()
+        
+        save_split(dataset, fold, df_train, df_val, df_test, split_mode="random")
+        save_mol_features(dataset, fold, df_train, split_mode="random")
+        all_folds.append((df_train, df_val, df_test))
+        fold += 1
+    return all_folds
 
-    n_splits = args_dict.get("n_splits", 5)
-    seed = args_dict.get("seed", 42)
-    val_size = args_dict.get("val_size", 0.1)
+def trans(dataset, df_data, tvt_type, seed, fold, train_stats=None, rna_embeddings=None,
+          force_reprocess=False, split_mode="random", max_rna_len=401,
+          n_splits=10, val_size=0.1):
+    drug_ids = df_data["Molecule_ID"].tolist()
+    drug_smiles = df_data["SMILES"].tolist()
+    rna_ids = df_data["RNA_ID"].tolist()
+    rna_seqs = df_data["RNA_Sequence"].tolist()
+    labels = df_data["pKd"].values
 
-    all_folds = read_raw_data(
-        args_dict["dataset_path"],
-        n_splits=n_splits,
-        seed=seed,
-        val_size=val_size,
+    smile_graph = get_smiles_graph(dataset)
+    drug_fp = [compute_fingerprint(sm) for sm in drug_smiles]
+
+    cache_fp = processed_cache_fingerprint(
+        seed, n_splits, val_size, split_mode, max_rna_len
     )
+    manifest_path = os.path.join(
+        "data", "processed", f"{dataset}_random_split_manifest.json"
+    )
+    if split_mode == "random" and os.path.isfile(manifest_path):
+        with open(manifest_path, "rb") as f:
+            archive_hash = hashlib.sha256(f.read()).hexdigest()[:12]
+        cache_fp += f"_fixed{archive_hash}"
 
-    for fold, fold_data in enumerate(all_folds, start=1):
-        for df_subset, split_name in zip(
-            fold_data,
-            ["tra", "val", "tes"],
-        ):
-            trans_multimodal(
-                args_dict["dataset_path"],
-                df_subset,
-                split_name,
-                fold,
-                args_dict,
-                models_dict,
-                device,
-            )
+    pyg_data = MultimodalDataset(
+        root="data",
+        dataset=f"{split_prefix(dataset, split_mode, fold)}_{tvt_type}_L{int(max_rna_len)}_{cache_fp}",
+        xd=drug_smiles,
+        xt=rna_seqs,
+        y=labels,
+        drug_fp=drug_fp,
+        drug_id=drug_ids,
+        rna_id=rna_ids,
+        smile_graph=smile_graph,
+        y_stats=train_stats,
+        rna_embeddings=rna_embeddings,
+        force_reprocess=force_reprocess,
+        max_rna_len=max_rna_len
+    )
+    return pyg_data
 
-    print("[Done] Data generation completed.")
+def prepare_all_data(dataset, n_splits, seed, val_size, split_mode, max_rna_len=401):
+    print(f"\n[Data Preparation] Dataset: {dataset} | Mode: {split_mode} | Folds: {n_splits} | Seed: {seed}")
+    
+    if split_mode != "random":
+        raise ValueError(
+            f"Unsupported split_mode={split_mode!r}; only 'random' is supported."
+        )
 
+    rna_emb_dict = extract_rna_features(dataset, force_recalc=False)
 
-def get_args():
-    parser = argparse.ArgumentParser(description="Offline multimodal feature extraction")
+    all_folds = read_raw_data_RNA_Molecule(dataset, n_splits, seed, val_size)
 
-    parser.add_argument("--dataset_path", type=str, default="data/RSID")
-    parser.add_argument("--n_splits", type=int, default=5)
-    parser.add_argument("--val_size", type=float, default=0.1)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--max_seq_len", type=int, default=267)
-    parser.add_argument("--max_mol_len", type=int, default=241)
-
-    parser.add_argument("--mol_chem_path", type=str, default="./pretrained_models/ChemBERTa-77M-MTR")
-    parser.add_argument("--mol_sem_path", type=str, default="./pretrained_models/biobert-base-cased-v1.2")
-    parser.add_argument("--rnabert_path", type=str, default="./pretrained_models/rnabert")
-
-    return parser.parse_args()
-
+    for fold, (df_tra, df_val, df_tes) in enumerate(all_folds, start=1):       
+        fold_stats = save_fold_train_stats(
+            dataset, fold, df_tra, split_mode=split_mode
+        )
+        trans(dataset, df_tra, "tra", seed, fold, train_stats=fold_stats,
+              rna_embeddings=rna_emb_dict, force_reprocess=True,
+              split_mode=split_mode, max_rna_len=max_rna_len,
+              n_splits=n_splits, val_size=val_size)
+        trans(dataset, df_val, "val", seed, fold, train_stats=fold_stats,
+              rna_embeddings=rna_emb_dict, force_reprocess=True,
+              split_mode=split_mode, max_rna_len=max_rna_len,
+              n_splits=n_splits, val_size=val_size)
+        trans(dataset, df_tes, "tes", seed, fold, train_stats=fold_stats,
+              rna_embeddings=rna_emb_dict, force_reprocess=True,
+              split_mode=split_mode, max_rna_len=max_rna_len,
+              n_splits=n_splits, val_size=val_size)
+    print("[Data Preparation] Finished successfully.")
 
 if __name__ == "__main__":
-    run_generation(get_args())
+    prepare_all_data(
+        dataset="RNA-Molecule",
+        n_splits=10,
+        seed=42,
+        val_size=0.1,
+        split_mode="random",
+        max_rna_len=401
+    )
