@@ -1,263 +1,312 @@
-# AffiEvo-RMI
+# StruSem-RMI
 
-**AffiEvo-RMI** is a computational framework for **RNA–small-molecule binding affinity prediction and structure-constrained molecular optimization**. It combines multimodal affinity prediction with lead-guided evolutionary refinement to prioritize candidate molecules for a given RNA sequence.
+**StruSem-RMI** is a knowledge-enhanced multimodal framework for RNA-small molecule interaction prediction built on the **RSID** benchmark. The model integrates RNA sequence, RNA secondary structure, RNA semantic information, small-molecule structure, and small-molecule semantic information within a dual-branch architecture.
 
-The model predicts a continuous binding affinity value (**pKd**), rather than a binary interaction label. Its trained predictor also serves as an **affinity surrogate** during molecular optimization. Reported affinity gains are surrogate-predicted results and require independent biochemical or experimental validation.
+The accompanying RSID benchmark contains **1,665 RNA-small molecule interaction records**, covering **211 RNAs**, **857 small molecules**, and **105 peer-reviewed publications**.
+
+![StruSem-RMI framework](figures/framework.jpg)
 
 ## Overview
 
-The overall framework of **AffiEvo-RMI** is illustrated below.
+StruSem-RMI combines five input modalities:
 
-![AffiEvo-RMI framework](figures/framework.png)
+- **RNA sequence** encoded by RNABERT
+- **RNA secondary structure** represented as a relation-aware graph and encoded by RGCN
+- **RNA semantic information** encoded by BioBERT
+- **Small-molecule structure** encoded from SMILES by ChemBERTa
+- **Small-molecule semantic information** encoded by BioBERT
 
-## Repository Layout
+The modality-specific representations are projected into a shared latent space, fused with mask-aware adaptive weighting, processed through direction-specific branch transformations and interaction-level representation learning, and optimized using weighted binary cross-entropy with an auxiliary interaction contrastive loss.
+
+In the five-fold warm-start evaluation, StruSem-RMI achieved:
+
+| Metric | Performance |
+|---|---:|
+| AUC | 88.65 ± 0.50% |
+| AUPR | 92.79 ± 0.59% |
+
+## Repository Structure
 
 ```text
-AffiEvo-RMI/
-├── README.md
-├── requirements.txt
-├── environment.yml
-├── create_data.py
-├── training.py
-├── inference.py
-├── evaluate_optimization.py
-├── models/
-│   ├── predictor.py
-│   └── optimizer.py
-├── utils/
-│   ├── chem_utils.py
-│   ├── train_metrics.py
-│   ├── sascorer.py
-│   └── fpscores.pkl.gz               # SA fragment scores
-├── pre-train/
-│   └── RNA-FM/
-│       ├── config.json
-│       ├── pytorch_model.bin
-│       └── ...                       # Compatible tokenizer files
+.
 ├── data/
-│   ├── RNA-Molecule/
+│   ├── RSID/
 │   │   ├── Molecule.xlsx
 │   │   ├── RNA.xlsx
 │   │   └── RNA-Molecule.xlsx
-│   └── processed/
-│       ├── RNA-Molecule_random_fold1_tra.csv
-│       ├── RNA-Molecule_random_fold1_val.csv
-│       ├── RNA-Molecule_random_fold1_tes.csv
-│       ├── RNA-Molecule_random_fold1_train_y_stats.pt
-│       ├── ...                       # Corresponding files for folds 2–10
-│       └── RNA-Molecule_random_split_manifest.json
-├── results/
-│   ├── models/
-│   │   └── random_best_predictor_fold1.pt
-│   └── optimization/
-│       └── optimization_cases.csv
+│   └── processed.zip
 ├── figures/
-│   └── framework.png
-└── predict/
-    ├── test_data.csv
-    └── results_inference.csv
+├── model/
+├── prediction/
+├── README.md
+├── create_data.py
+├── environment.yml
+├── model.py
+├── predict.py
+├── requirements.txt
+├── training.py
+└── utils.py
 ```
 
-The retained dataset, fixed random-interaction partitions and training-derived normalization parameters, a fold-1 predictor checkpoint, and the original case-level optimization results are included. RNA-FM weights must be obtained separately. Feature caches and additional training or optimization outputs are generated during execution.
+Download the pretrained encoders into `pretrained_models/` as described below.
+The `data/processed/` and `result/` directories are generated during data preparation and training.
 
-## Environment
+## Installation
 
-The supplied `environment.yml` describes an environment named **AffiEvo-RMI** with Python 3.11. The project relies on PyTorch, PyTorch Geometric, Transformers, RDKit, NumPy, pandas, SciPy, scikit-learn, and OpenPyXL.
+The original experimental environment used Python 3.11, PyTorch 2.5.1
+(CUDA 12.1), PyTorch Geometric 2.6.1 and Transformers 4.46.3.
 
-Create the environment and run the commands from the repository root:
+From the repository root, create and activate the environment:
 
 ```bash
 conda env create -f environment.yml
-conda activate AffiEvo-RMI
+conda activate StruSem-RMI
 ```
 
-Alternatively, on a compatible Linux x86_64 system with Python 3.11 and CUDA 12.1:
+Install PyTorch 2.5.1 for your hardware. For example, to use the original CUDA 12.1 build:
 
 ```bash
-pip install -r requirements.txt
+python -m pip install torch==2.5.1 torchvision==0.20.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu121
 ```
 
-The reference environment uses Python 3.11.11, PyTorch 2.5.1, CUDA 12.1, PyTorch Geometric 2.7.0, and RDKit 2024.09.6. `requirements.txt` specifies the corresponding CUDA/PyG wheel sources and pinned project dependencies. Other platforms or CUDA versions may require compatible alternative wheels.
+For CPU-only systems or other CUDA builds, follow the
+[official PyTorch 2.5.1 installation instructions](https://pytorch.org/get-started/previous-versions/#v251)
+instead. End-to-end compatibility on other platforms has not been verified.
 
-### RNA-FM weights
+Install the remaining dependencies and verify package compatibility:
 
-Both `create_data.py` and `inference.py` read RNA-FM from:
-
-```text
-pre-train/RNA-FM/
+```bash
+python -m pip install -r requirements.txt
+python -m pip check
 ```
 
-Place the compatible RNA-FM configuration, tokenizer files, and `pytorch_model.bin` weights in this directory.
+## Pretrained Models
 
-RNA-FM tokenization uses a maximum of **1,024 input tokens**; the downstream dataset representation is padded or truncated to **401 embedding positions** by default. These limits refer to different processing stages.
+Download the following checkpoints into their corresponding local directories:
 
-### Synthetic-accessibility scorer
-
-The SA scorer and its fragment-score file are included as `utils/sascorer.py` and `utils/fpscores.pkl.gz`. Keep both files in the `utils/` directory.
-
-## Data Preparation
-
-The retained dataset is included under `data/RNA-Molecule/` and contains 289 RNA targets, 738 molecules, and 1,328 RNA–molecule interactions.
-
-| File | Required columns | Purpose |
+| Encoder | Download | Local directory |
 |---|---|---|
-| `Molecule.xlsx` | `Molecule_ID`, `SMILES` | Maps molecule identifiers to molecular structures |
-| `RNA.xlsx` | `RNA_ID`, `RNA_Sequence` | Maps RNA identifiers to nucleotide sequences |
-| `RNA-Molecule.xlsx` | `RNA_ID`, `Molecule_ID`, `pKd` | RNA–molecule pairs with **continuous numeric** binding affinity labels |
+| ChemBERTa | [ChemBERTa-77M-MTR](https://huggingface.co/DeepChem/ChemBERTa-77M-MTR) | `pretrained_models/ChemBERTa-77M-MTR/` |
+| BioBERT | [biobert-base-cased-v1.2](https://huggingface.co/dmis-lab/biobert-base-cased-v1.2) | `pretrained_models/biobert-base-cased-v1.2/` |
+| RNABERT | [RNABERT-StruSem-RMI](https://huggingface.co/zxliu54/RNABERT-StruSem-RMI) | `pretrained_models/rnabert/` |
 
-The IDs in the interaction table must match those in the molecule and RNA tables.
+### RNABERT installation
 
-To prepare the default ten-fold random-interaction data separately:
-
-```bash
-python create_data.py
-```
-
-This prepares RNA-FM embeddings, molecular graph and fingerprint features, fold-specific target normalization statistics, and PyTorch Geometric caches under `data/processed/`.
-
-The included split manifest identifies the fixed ten-fold random-interaction partitions (seed 42; validation fraction 0.1 of the outer training pool). `create_data.py` uses these CSVs directly and preserves their row order when the manifest is present. The partitions were reconstructed using the original split-generation procedure; all 1,328 held-out records and their within-fold order match the archived optimization cases. Exact historical training/validation membership has not been independently established. Use a separate workspace for different split settings.
-
-You may skip the separate preparation command because `training.py` calls the data-preparation routine itself.
-
-The supplied training workflow uses random-interaction cross-validation (`--split_mode random`).
-
-## Model Training
-
-Run the default training configuration:
+No separate RNABERT package is required. After installing the dependencies, run:
 
 ```bash
-python training.py --stage train --dataset RNA-Molecule --split_mode random --n_splits 10 --seed 42
+hf download zxliu54/RNABERT-StruSem-RMI config.json model.safetensors vocab.txt special_tokens_map.json tokenizer_config.json --local-dir pretrained_models/rnabert
 ```
 
-Training uses the supplied stratified ten-fold partitions with an inner validation subset, fits one predictor per fold, selects checkpoints based on **validation Pearson correlation**, and records regression performance. The main reported metrics include RMSE, MAE, R², Pearson correlation, and Spearman correlation. Labels are normalized using statistics from the corresponding training fold.
-
-Default settings in `training.py` include:
-
-| Setting | Default |
-|---|---:|
-| Outer folds / validation fraction | 10 / 0.1 |
-| Seed / maximum epochs | 42 / 500 |
-| Batch size / learning rate | 64 / 0.0005 |
-| Weight decay / dropout | 0.0005 / 0.8 |
-| Embedding dimension / GATv2 layers | 128 / 3 |
-| Configured attention heads | 4 |
-| Huber / ranking / outer auxiliary weights | 1.0 / 0.1 / 0.005 |
-| Alignment / hard-mining weights | 0.05 / 2.0 |
-| Pairwise ranking margin | 0.01 |
-
-The predictor internally uses half of the configured `num_heads` value for the GATv2 and cross-attention heads, so the default command-line value of 4 corresponds to **2 heads** in those modules.
-
-The repository includes `results/models/random_best_predictor_fold1.pt` for direct inference. Training writes fold-specific predictor checkpoints using this naming convention:
+Alternatively, download the files manually from the
+[RNABERT-StruSem-RMI repository](https://huggingface.co/zxliu54/RNABERT-StruSem-RMI/tree/main).
 
 ```text
-results/models/random_best_predictor_fold1.pt
-results/models/random_best_predictor_fold2.pt
+pretrained_models/
+├── ChemBERTa-77M-MTR/
+├── biobert-base-cased-v1.2/
+└── rnabert/
+    ├── config.json
+    ├── model.safetensors
+    ├── vocab.txt
+    ├── special_tokens_map.json
+    └── tokenizer_config.json
+```
+
+The supplied checkpoint is loaded by `create_data.py` using:
+
+```python
+from transformers import AutoModel
+from create_data import SimpleRnaTokenizer
+
+path = "pretrained_models/rnabert"
+tokenizer = SimpleRnaTokenizer.from_pretrained(path)
+model = AutoModel.from_pretrained(path, local_files_only=True, use_safetensors=True).eval()
+```
+
+Use the original tokenizer and vocabulary to reproduce the 120-dimensional
+RNA sequence features (`pooler_output`, maximum input length of 267 tokens).
+
+### Checkpoint verification
+
+| File | SHA-256 |
+|---|---|
+| `model.safetensors` | `eb3a6d402126a5f5bf1972e9679a1f22484e73e920b28901618aed4767d31082` |
+| `config.json` | `e67e6e33fa63d178e3b7b3921c1a8efa5e10a1db3cee8b017c38c83c87f3fb8f` |
+| `vocab.txt` | `686c991af8379cbb812ada930086ad17f820327a99097eb7857ae38ef2da2572` |
+
+```bash
+python -c "import hashlib; from pathlib import Path; p=Path('pretrained_models/rnabert'); [print(n, hashlib.sha256((p/n).read_bytes()).hexdigest()) for n in ('model.safetensors','config.json','vocab.txt')]"
+```
+
+Compare the hashes with the table above. For detailed preprocessing settings,
+model attribution and licensing, see the [model card](https://huggingface.co/zxliu54/RNABERT-StruSem-RMI)
+and Supplementary Method S6. RNABERT is credited to its
+[original authors](https://doi.org/10.1093/nargab/lqac012).
+
+## Dataset Preparation
+
+Place the RSID input files in:
+
+```text
+data/RSID/
+├── Molecule.xlsx
+├── RNA.xlsx
+└── RNA-Molecule.xlsx
+```
+
+The training pipeline expects the following core fields.
+
+### `Molecule.xlsx`
+
+| Column | Description |
+|---|---|
+| `Small molecule_ID` | Unique small-molecule identifier |
+| `SMILES` | Standardized molecular representation |
+| `Small molecule information` | Small-molecule semantic description |
+
+### `RNA.xlsx`
+
+| Column | Description |
+|---|---|
+| `RNA_ID` | Unique RNA identifier |
+| `1D Sequence` | RNA nucleotide sequence |
+| `Dot bracket` | Sequence-aligned secondary structure |
+| `RNA information` | RNA semantic description |
+
+### `RNA-Molecule.xlsx`
+
+| Column | Description |
+|---|---|
+| `RNA_ID` | RNA identifier |
+| `Small molecule_ID` | Small-molecule identifier |
+| `label` | Binary interaction label (`0` or `1`) |
+
+## Training
+
+Run:
+
+```bash
+python training.py
+```
+
+The training script automatically:
+
+1. performs stratified five-fold splitting,
+2. extracts and caches pretrained multimodal features when necessary,
+3. trains the full StruSem-RMI model,
+4. selects checkpoints according to validation AUC,
+5. applies early stopping, and
+6. saves fold-level evaluation results.
+
+Offline features are cached under:
+
+```text
+data/processed/
+```
+
+Preprocessed data for Fold 1 of the warm-start evaluation are provided in `data/processed.zip`. Extract the archive into `data/` before training.
+
+Trained checkpoints are saved as:
+
+```text
+model/RSID_fold1.pt
+model/RSID_fold2.pt
 ...
-results/models/random_best_predictor_fold10.pt
+model/RSID_fold5.pt
 ```
 
-Epoch-level logs are saved under `results/predictor/`. Training can replace the included fold-1 checkpoint; run new training in a separate working copy if the supplied checkpoint is to be preserved.
-
-## Evolutionary Refinement
-
-After obtaining or training all ten matching fold checkpoints, optimize the capped per-fold cohort using:
-
-```bash
-python training.py --stage opt --dataset RNA-Molecule --split_mode random --n_splits 10 --seed 42
-```
-
-To train and then optimize within one run:
-
-```bash
-python training.py --stage all --dataset RNA-Molecule --split_mode random --n_splits 10 --seed 42
-```
-
-The optimization defaults are:
-
-| Setting | Default |
-|---|---:|
-| Evolution steps / candidate population | 50 / 80 |
-| QED weight / SA weight | 1.5 / 0.08 |
-| Minimum Tanimoto similarity | 0.1 |
-| Maximum final SA | 5.5 |
-| Minimum surrogate-predicted ΔpKd for success | 0.3 |
-| Mutation probability thresholds | 0.35, 0.60, 0.80 |
-| Aromatic protection probability | 0.8 |
-
-The search ranks chemically feasible candidates with a composite score based on surrogate-predicted pKd, QED, and SA. Optimization-success flags additionally require all three conditions:
+Training metrics are written to:
 
 ```text
-predicted ΔpKd >= 0.3
-final SA       <= 5.5
-Tanimoto       >= 0.1
+result/
 ```
 
-The `training.py` optimization stage constructs a fixed cohort of at most ten distinct RNA targets per outer fold. For evaluation of all held-out RNA–molecule pairs, use `evaluate_optimization.py`; for user-defined pairs, use `inference.py`.
+Common training options can be changed from the command line, for example:
 
-Optimization output filenames follow the pattern:
+```bash
+python training.py --epochs 100 --batch_size 32 --lr 5e-4 --n_splits 5
+```
+
+## Prediction
+
+Prediction supports both XLSX (`.xlsx`) and CSV (`.csv`) input files.
+
+By default, prediction reads:
 
 ```text
-results/optimizer/random_fold1_optimized_<timestamp>.csv
+prediction/example.xlsx
 ```
 
-### Full held-out-pair evaluation
+Both input formats use the same column names:
 
-The original results for all 1,328 held-out RNA–lead pairs (Table 5) are available in [`results/optimization/optimization_cases.csv`](results/optimization/optimization_cases.csv). This file records the initial and final molecular structures, surrogate-predicted affinities, QED, SA, similarity, and success status. The reported aggregate results can be recalculated directly from this CSV without rerunning molecular optimization.
+| Column | Description |
+|---|---|
+| `SMILES` | Small-molecule SMILES |
+| `Small molecule information` | Small-molecule semantic description |
+| `1D Sequence` | RNA sequence |
+| `RNA information` | RNA semantic description |
+| `Dot bracket` | RNA secondary structure |
 
-To evaluate the held-out pairs of the included fold-1 checkpoint:
+The semantic annotation fields and the dot-bracket secondary-structure field may be left empty when the corresponding information is unavailable. All five column headers must be retained.
 
-```bash
-python evaluate_optimization.py --split_mode random --n_splits 10 --folds 1 --sim_cutoff 0.1 --output_dir results/optimization/fold1_reproduction
-```
+**Note:** The SMILES string must contain more than five characters for the molecular structure modality to be considered available. Otherwise, this modality is masked during multimodal fusion, rather than excluding the entire RNA–small molecule interaction pair.
 
-To rerun the full ten-fold evaluation, first provide the corresponding ten fold-specific checkpoints under `results/models/`:
-
-```bash
-python evaluate_optimization.py --split_mode random --n_splits 10 --sim_cutoff 0.1 --output_dir results/optimization/full_all_test_pairs_reproduction
-```
-
-The evaluator reads the fixed test partitions and training-derived normalization statistics. These commands write to separate output directories and leave the archived `results/optimization/optimization_cases.csv` unchanged. A single checkpoint supports fold-1 inference and evaluation, not the full ten-fold rerun.
-
-## Batch Inference
-
-`inference.py` supports two modes:
-
-- `predict`: report surrogate-predicted initial pKd, QED, and SA, without generating candidates.
-- `optimize`: report the initial prediction and run evolutionary refinement for each valid input row.
-
-### Input file
-
-The default input is `predict/test_data.csv`. Supply at least these two columns:
-
-```csv
-smiles,rna_sequence
-CCO,AUGCUAGCUAGCUAGCUAGC
-c1ccccc1,GGCAUUGCAUUGCAUUGCAU
-```
-
-The script also accepts Excel input and recognizes common alternative header spellings such as `SMILES` and `RNA_Sequence`. Empty SMILES or RNA sequences are skipped. These example rows illustrate the file format only, not expected affinity or optimization performance.
-
-### Affinity prediction only
-
-```bash
-python inference.py --mode predict --input_file predict/test_data.csv --output_file predict/predictions.csv --model_path results/models/random_best_predictor_fold1.pt
-```
-
-The output includes:
+Before prediction, make sure the checkpoint path in `predict.py` points to the desired trained model. The default is:
 
 ```text
-original_smiles, rna_sequence, Init_pKd, Init_QED, Init_SA
+model/RSID_fold1.pt
 ```
 
-### Prediction with molecular optimization
+### Run prediction
+
+From the repository root, run the default XLSX example:
 
 ```bash
-python inference.py --mode optimize --input_file predict/test_data.csv --output_file predict/optimized_candidates.csv --model_path results/models/random_best_predictor_fold1.pt --opt_steps 50 --opt_candidates 80 --sim_cutoff 0.1 --sa_cutoff 5.5 --success_delta 0.3
+python predict.py
 ```
 
-The output includes initial and final surrogate-predicted pKd, predicted ΔpKd, QED and SA scores, Tanimoto similarity, optimization-success status, and selected candidate SMILES.
+The default output is `prediction/prediction_results.xlsx`.
 
-**Inference notes:**
+To use CSV input, specify the input file:
 
-1. The included fold-1 checkpoint and `data/processed/RNA-Molecule_random_fold1_train_y_stats.pt` are used by default. No model retraining is required for the inference example; the compatible RNA-FM files are still required.
-2. Preserve `data/RNA-Molecule/RNA.xlsx` for cached RNA-embedding lookup. Previously unseen sequences are embedded with the local RNA-FM model.
+```bash
+python predict.py --input prediction/example.csv
+```
+
+If `example.csv` is not already available, convert the existing XLSX example without changing its column names:
+
+```bash
+python -c "import pandas as pd; pd.read_excel('prediction/example.xlsx').to_csv('prediction/example.csv', index=False, encoding='utf-8-sig')"
+```
+
+To save the predictions in CSV format:
+
+```bash
+python predict.py --input prediction/example.csv --output prediction/prediction_results.csv
+```
+
+Both `--input` and `--output` accept `.xlsx` or `.csv` paths. The file format is selected automatically from the filename extension. If `--output` is omitted, predictions are saved to `prediction/prediction_results.xlsx`, regardless of the input format.
+
+To display the available command-line options:
+
+```bash
+python predict.py --help
+```
+
+All commands use the same default checkpoint, `model/RSID_fold1.pt`.
+
+The output retains the original input columns and includes the following prediction columns:
+
+| Column | Description |
+|---|---|
+| `Interaction_Score` | Continuous positive-class prediction score (0–1), obtained by applying the sigmoid function to the model output. Higher scores indicate a stronger model prediction of interaction and can be used to rank candidate ligands in descending order. |
+| `Prediction` | Binary prediction: `1` (predicted interaction) when `Interaction_Score` is greater than or equal to 0.5; `0` (predicted non-interaction) otherwise. |
+
+The `Interaction_Score` is a model-derived score, not a calibrated probability of interaction. Use continuous scores rather than binary predictions when calculating ROC-AUC or AUPR.
+
+## RSID
+
+RSID is a manually curated, literature-traceable benchmark for RNA-small molecule interaction prediction. It integrates RNA sequences, sequence-aligned secondary structures, standardized molecular representations, quantitative interaction evidence, and entity-indexed semantic annotations.
+
+RSID web platform: [https://rsid.hzau.edu.cn](https://rsid.hzau.edu.cn)
